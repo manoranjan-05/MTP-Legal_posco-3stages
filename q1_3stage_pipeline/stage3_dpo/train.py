@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""
+Stage 3: DPO alignment (TRL) on top of M2.
+
+STRICT:
+- Dataset derives from master dialogue JSONL (split) only.
+- Chosen = ground truth.
+- Rejected = dynamic hard negatives (NOT stored in dataset).
+- Reference model = M2 (frozen).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import random
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[2]
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+
+from q1_3stage_pipeline.stage2_multi_objective.hard_negatives import (
+    corrupt_legal_text,
+    cross_sample_negative,
+    model_negative_generate,
+    select_hard_negative,
+)
+from q1_3stage_pipeline.utils import DatasetBuilder, load_jsonl, set_global_seed
+
+def load_prefs(path: str) -> dict:
+    prompts, chosen, rejected = [], [], []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            prompts.append(row["prompt"])
+            chosen.append(row["chosen"])
+            rejected.append(row["rejected"])
+    return {"prompt": prompts, "chosen": chosen, "rejected": rejected}
+
+
+def main() -> None:
+    try:
+        import torch
+        from datasets import Dataset
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from trl import DPOConfig, DPOTrainer
+        from sentence_transformers import SentenceTransformer
+    except ImportError as e:
+        raise SystemExit(f"Install trl peft datasets: {e}") from e
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--m2-path", required=True, help="Stage2 final checkpoint folder (HF) for policy init + reference.")
+    ap.add_argument("--train-jsonl", default="", help="Dialogue-level split JSONL (strict). If set, preferences are generated dynamically.")
+    ap.add_argument("--preferences", default="", help="Optional: prebuilt preferences JSONL (not recommended for strict mode).")
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--beta", type=float, default=0.1)
+    ap.add_argument("--lr", type=float, default=5e-6)
+    ap.add_argument("--epochs", type=float, default=1.0)
+    ap.add_argument("--batch-size", type=int, default=1)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--max-length", type=int, default=2048)
+    ap.add_argument("--max-prompt-length", type=int, default=1536)
+    args = ap.parse_args()
+
+    set_global_seed(args.seed)
+
+    m2_path = args.m2_path if os.path.isabs(args.m2_path) else str(_REPO / args.m2_path)
+
+    if args.preferences and args.train_jsonl:
+        raise SystemExit("Provide only one of --train-jsonl (strict dynamic) or --preferences.")
+    if not args.preferences and not args.train_jsonl:
+        raise SystemExit("Provide --train-jsonl (recommended) or --preferences.")
+
+    if args.preferences:
+        raw = load_prefs(args.preferences if os.path.isabs(args.preferences) else str(_REPO / args.preferences))
+        dataset = Dataset.from_dict(raw)
+    else:
+        split_path = args.train_jsonl if os.path.isabs(args.train_jsonl) else str(_REPO / args.train_jsonl)
+        rows = load_jsonl(split_path)
+        builder = DatasetBuilder(rows)
+        sft = builder.build_sft()
+
+        # Frozen SBERT for filtering/hard mining.
+        sbert = SentenceTransformer("sentence-transformers/all-mpnet-base-v2")
+        for p in sbert.parameters():
+            p.requires_grad = False
+
+        # We'll load policy model first (used for generation of model negative).
+        tok = AutoTokenizer.from_pretrained(m2_path, use_fast=False)
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
+        policy_for_gen = AutoModelForCausalLM.from_pretrained(m2_path, torch_dtype=torch.float16, device_map="auto")
+        gen_device = next(policy_for_gen.parameters()).device
+
+        rng = random.Random(args.seed)
+        prompts, chosen, rejected = [], [], []
+        for ex in sft:
+            x = ex["prompt"]
+            y_pos = ex["output"]
+            # Dynamic rejected from 3 candidate sources.
+            cand1 = model_negative_generate(policy_for_gen, tok, x, gen_device, rng)
+            cand2 = corrupt_legal_text(y_pos)
+            cand3 = cross_sample_negative(sft, rng, avoid_dialogue_id=str(ex.get("dialogue_id", "")))
+            y_neg = select_hard_negative(
+                x=x,
+                y_pos=y_pos,
+                candidates=[cand1, cand2, cand3],
+                sentence_encoder=sbert,
+                sim_high_threshold=0.2,
+            )
+            prompts.append(x)
+            chosen.append(y_pos)
+            rejected.append(y_neg)
+
+        del policy_for_gen
+        torch.cuda.empty_cache()
+        dataset = Dataset.from_dict({"prompt": prompts, "chosen": chosen, "rejected": rejected})
+
+    tok = AutoTokenizer.from_pretrained(m2_path, use_fast=False)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+
+    # Policy init = M2; Reference = M2 frozen (strict spec).
+    model = AutoModelForCausalLM.from_pretrained(m2_path, torch_dtype=torch.float16, device_map="auto")
+    ref_model = AutoModelForCausalLM.from_pretrained(m2_path, torch_dtype=torch.float16, device_map="auto")
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad = False
+
+    dpo_args = DPOConfig(
+        output_dir=args.output_dir,
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        beta=args.beta,
+        max_length=args.max_length,
+        max_prompt_length=args.max_prompt_length,
+        logging_steps=10,
+        save_steps=200,
+        fp16=torch.cuda.is_available(),
+        seed=args.seed,
+    )
+
+    try:
+        trainer = DPOTrainer(
+            model=model,
+            ref_model=ref_model,
+            args=dpo_args,
+            train_dataset=dataset,
+            processing_class=tok,
+        )
+    except TypeError:
+        trainer = DPOTrainer(
+            model=model,
+            ref_model=ref_model,
+            args=dpo_args,
+            train_dataset=dataset,
+            tokenizer=tok,
+        )
+
+    trainer.train()
+    trainer.save_model(os.path.join(args.output_dir, "final"))
+    tok.save_pretrained(os.path.join(args.output_dir, "final"))
+    print("Saved", os.path.join(args.output_dir, "final"))
+
+
+if __name__ == "__main__":
+    main()
+
